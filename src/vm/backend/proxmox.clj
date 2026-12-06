@@ -87,7 +87,8 @@
 
 (defn- resolve-disk-format
   "Return the disk format to use, honoring PVE_DISK_FORMAT unless it's \"auto\"
-  (or blank), in which case detect from the storage type. Memoized per storage."
+  (or blank), in which case detect from the type of this machine's storage
+  (`storage-of`: machines/<name>/storage, else PVE_STORAGE). Memoized per storage."
   [cfg name]
   (let [fmt (str/lower-case (or (:pve-disk-format cfg) "auto"))
         stg (machine/storage-of cfg name)]
@@ -158,6 +159,19 @@
 
 (defn- disk-ref [config virtio]
   (some-> (config-line config virtio) (str/split #",") first))
+
+(defn- volume-id
+  "Canonical Proxmox volume id (`storage:volname`) from a qm drive value.
+  Strips trailing drive options (`size=`, `iothread=`, ...). Nil when `drive`
+  is missing, is not a volume id, or the storage prefix is not a safe storage
+  name (see `vm.machine/valid-storage-name?`)."
+  [drive]
+  (when (string? drive)
+    (let [raw (-> drive str/trim (str/split #"," 2) first)
+          storage (when (str/includes? raw ":")
+                    (first (str/split raw #":" 2)))]
+      (when (machine/valid-storage-name? storage)
+        raw))))
 
 (defn- agent-ipv4
   "The interface's first non-loopback IPv4 address, from a guest-agent
@@ -298,8 +312,10 @@
 (defn- with-nbd-mount
   "Connect `disk-path` via qemu-nbd, mount partition `part` (e.g. \"p1\") at a
   fresh mount point, run (f mount-point), and always unmount/disconnect after.
-  Returns nil if no free nbd device (caller decides whether that is fatal)."
-  [cfg disk-path part mount-prefix fatal? f]
+  Returns nil if no free nbd device (caller decides whether that is fatal).
+  `name` is the machine whose storage selects the qemu-nbd format
+  (`resolve-disk-format`): the disk was imported onto that storage."
+  [cfg name disk-path part mount-prefix fatal? f]
   (let [mp (str mount-prefix "-" (pid-suffix))]
     (pve-ssh-soft cfg "modprobe nbd max_part=16 2>/dev/null || true")
     (pve-ssh cfg (format "mkdir -p %s" mp))
@@ -310,7 +326,7 @@
           (do (println "Warning: No free nbd device found, skipping") nil))
         (do
           (when fatal? (println (format "Using nbd device: %s" nbd)))
-          (pve-ssh cfg (format "qemu-nbd -f %s -c %s '%s'" (resolve-disk-format cfg) nbd disk-path))
+          (pve-ssh cfg (format "qemu-nbd -f %s -c %s '%s'" (resolve-disk-format cfg name) nbd disk-path))
           (Thread/sleep 2000)
           (pve-ssh-soft cfg (format "partprobe %s 2>/dev/null || true" nbd))
           (Thread/sleep 1000)
@@ -446,7 +462,7 @@
             (println (format "Var disk path: %s" var-path))
             (let [tmp (identity/stage-identity! cfg name)]
               (try
-                (with-nbd-mount cfg var-path "p1" "/mnt/nixos-var-sync" true
+                (with-nbd-mount cfg name var-path "p1" "/mnt/nixos-var-sync" true
                                 (fn [mp]
                                   (pve-ssh cfg (format "mkdir -p %s/identity" mp))
                                   (pve-rsync! cfg (str tmp "/") (format "%s:%s/identity/" (:pve-host cfg) mp))
@@ -660,7 +676,7 @@
       (let [var-path (pve-ssh cfg (format "pvesm path '%s'" var-ref))]
         (if (str/blank? var-path)
           (println (format "Warning: Could not resolve path for volume '%s', skipping overlay wipe" var-ref))
-          (with-nbd-mount cfg var-path "p1" "/mnt/nixos-overlay-wipe" false
+          (with-nbd-mount cfg name var-path "p1" "/mnt/nixos-overlay-wipe" false
                           (fn [mp]
                             (pve-ssh cfg (format "rm -rf %s/nix-overlay/upper %s/nix-overlay/work" mp mp))
                             (pve-ssh cfg (format "mkdir -p %s/nix-overlay/upper %s/nix-overlay/work" mp mp))
@@ -839,7 +855,7 @@
                   disk-path (pve-ssh cfg (format "pvesm path '%s'" disk-ref*))
                   hostname (machine/read-field cfg dest "hostname")
                   machine-id (machine/read-field cfg dest "machine-id")]
-              (with-nbd-mount cfg disk-path "p2" "/mnt/nixos-clone-identity" false
+              (with-nbd-mount cfg dest disk-path "p2" "/mnt/nixos-clone-identity" false
                               (fn [mp]
                                 (pve-ssh cfg (format "echo '%s' > %s/etc/hostname" hostname mp))
                                 (pve-ssh cfg (format "echo '%s' > %s/etc/machine-id" machine-id mp))
@@ -850,7 +866,7 @@
             (println "Wiping SSH host key inherited from source...")
             (let [var-ref (disk-ref (pve-ssh cfg (format "qm config %s" dest-vmid)) "virtio1")
                   var-path (pve-ssh cfg (format "pvesm path '%s'" var-ref))]
-              (with-nbd-mount cfg var-path "p1" "/mnt/nixos-ssh-cleanup" false
+              (with-nbd-mount cfg dest var-path "p1" "/mnt/nixos-ssh-cleanup" false
                               (fn [mp]
                                 (pve-ssh-soft cfg (format "rm -f %s/identity/ssh_host_ed25519_key %s/identity/ssh_host_ed25519_key.pub" mp mp)))))
             (b/sync-identity this cfg dest)))
@@ -894,11 +910,20 @@
       (println "Transferring new boot disk to Proxmox...")
       (pve-rsync! cfg (str vd "/boot-flat.qcow2") (format "%s:%s/%s/boot.qcow2" (:pve-host cfg) stg name))
       (pve-ssh-soft cfg (format "qm set %s --delete virtio0" vmid))
-      (let [old-disk (some-> (->> (str/split-lines (try (pve-ssh cfg (format "qm config %s" vmid)) (catch Exception _ "")))
-                                  (filter #(str/starts-with? % "unused")) first)
-                             (str/replace #"^unused[0-9]*: " ""))]
-        (when-not (str/blank? old-disk)
-          (pve-ssh-soft cfg (format "pvesh delete /nodes/%s/storage/%s/content/%s" (pc/node cfg) (machine/storage-of cfg name) old-disk))))
+      (let [old-drive (some-> (->> (str/split-lines (try (pve-ssh cfg (format "qm config %s" vmid)) (catch Exception _ "")))
+                                   (filter #(str/starts-with? % "unused")) first)
+                              (str/replace #"^unused[0-9]*: " ""))
+            ;; Volume id is `storage:volname`. Delete on that storage, not
+            ;; machines/<name>/storage — the file may have been edited after
+            ;; the disk was imported.
+            old-vol (volume-id old-drive)]
+        (if old-vol
+          (pve-ssh-soft cfg (format "pvesh delete /nodes/%s/storage/%s/content/%s"
+                                    (pc/node cfg)
+                                    (first (str/split old-vol #":" 2))
+                                    old-vol))
+          (when-not (str/blank? old-drive)
+            (println (format "Warning: leaving detached disk '%s' unused; its storage id is not a safe storage name." old-drive)))))
       (println "Importing new boot disk...")
       (pve-ssh! cfg (format "qm importdisk %s %s/%s/boot.qcow2 %s --format %s" vmid stg name (machine/storage-of cfg name) (resolve-disk-format cfg name)))
       (let [new-disk (some-> (->> (str/split-lines (pve-ssh cfg (format "qm config %s" vmid)))

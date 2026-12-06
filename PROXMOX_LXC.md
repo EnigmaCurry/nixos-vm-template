@@ -69,10 +69,12 @@ PVE_BACKUP_STORAGE=local
 > like `rust` works only if a storage of that name exists (`pvesm status`). This
 > is the most common first-run mistake.
 
-> **Per-machine override:** a machine can use a different storage by putting a
-> one-line `storage` file in its machine config directory (e.g.
-> `machines/<name>/storage` containing `SSD1T`); absent or blank = the global
-> `PVE_STORAGE` above.
+> **Per-machine override:** before `just create`, write a one-line `storage`
+> file yourself (for example `machines/<name>/storage` containing `SSD1T`).
+> Create does not generate this file. A missing or blank file means the global
+> `PVE_STORAGE` above. The id must match `[A-Za-z0-9_.-]+`. `just clone` copies
+> the source machine's `storage` file, so the clone is created on the same
+> storage.
 
 ## Quick Start (Proxmox LXC)
 

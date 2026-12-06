@@ -50,10 +50,15 @@ Set these in your `.env` file or as environment variables:
 | `PVE_DISK_FORMAT` | No | `auto` | Disk format for import (`auto`, `qcow2`, or `raw`). `auto` detects from the PVE storage type. |
 | `PVE_BACKUP_STORAGE` | No | `local` | Storage for vzdump backups |
 
-> **Per-machine override:** a machine can use a different storage by putting a
-> one-line `storage` file in its machine config directory (e.g.
-> `machines/<name>/storage` containing `local-zfs`); absent or blank = the
-> global `PVE_STORAGE` above.
+> **Per-machine override:** before `just create`, write a one-line `storage`
+> file yourself (for example `machines/<name>/storage` containing `local-zfs`).
+> Create does not generate this file. A missing or blank file means the global
+> `PVE_STORAGE` above. The id must match `[A-Za-z0-9_.-]+`. `just clone` copies
+> the source machine's `storage` file, so the clone is created on the same
+> storage. Editing the file later does not move disks already imported; the
+> next `just upgrade` imports the new boot disk onto the storage named in the
+> file and deletes the previous boot volume from the storage encoded in that
+> volume id (`storage:volname`).
 
 Example `.env`:
 

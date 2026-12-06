@@ -20,10 +20,29 @@ Each VM has a machine config directory at `machines/<name>/` containing:
 - `hosts` - Extra /etc/hosts entries (optional)
 - `vmid` - Proxmox VMID (proxmox backend only)
 - `pci_devices` - Proxmox PCI passthrough (proxmox backend only); one `--hostpciN` spec per line. See [PROXMOX.md](PROXMOX.md#gpu-passthrough).
-- `storage` - Proxmox storage for the VM's disks (proxmox / proxmox-lxc backends only); absent or blank = the global `PVE_STORAGE` default
 
 These files are generated during `just create` and preserved across
 `just upgrade`, `just sync-identity`, and `just recreate`.
+
+## Proxmox disk storage
+
+On the `proxmox` and `proxmox-lxc` backends, disks go to the global
+`PVE_STORAGE` unless a machine pins a different storage. The pin is an
+optional one-line file, `machines/<name>/storage`, that you create by hand
+before `just create`. Create leaves an existing file in place and does not
+write one. A missing or blank file means `PVE_STORAGE`.
+
+```bash
+# One storage id, as shown by `pvesm status` on the node.
+mkdir -p machines/myvm
+echo local-zfs > machines/myvm/storage
+just create myvm
+```
+
+The id must match `[A-Za-z0-9_.-]+` (letters, digits, `_`, `.`, `-`).
+`just clone` copies the source machine's `storage` file, so the clone is
+created on that same storage. See [PROXMOX.md](PROXMOX.md) and
+[PROXMOX_LXC.md](PROXMOX_LXC.md).
 
 ## Custom Firewall Ports
 
