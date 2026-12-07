@@ -183,6 +183,21 @@ you multi-select which to pass through. For any other profile, edit
   wiki](https://pve.proxmox.com/wiki/PCI_Passthrough) for the full
   host setup.
 
+## USB passthrough
+
+The Proxmox backend passes host USB devices through via the per-machine
+file `machines/<name>/usb_devices`. Each non-comment line becomes one
+`--usb<N>` argument to `qm set`; run `just upgrade <name>` (or `just
+recreate`) to apply changes.
+
+```
+# machines/moon/usb_devices
+host=1908:1331                  # by vendor:product ID (any port)
+host=1-1                        # by host BUS-PORT (whatever is plugged in there)
+```
+
+Find IDs and ports on the PVE host with `lsusb` and `lsusb -t`.
+
 ## Backups (Proxmox)
 
 Proxmox backups use `vzdump` and are stored on `PVE_BACKUP_STORAGE`:

@@ -200,11 +200,11 @@
     (pve-ssh! cfg (format "pvesh create /nodes/%s/qemu/%s/firewall/rules --type in --action ACCEPT --proto icmp --enable 1" node vmid))
     (println "Proxmox firewall configured.")))
 
-;; ─── PCI passthrough ─────────────────────────────────────────────────────────
+;; ─── PCI / USB passthrough ───────────────────────────────────────────────────
 
-(defn- pci-device-lines
-  "Read machines/<name>/pci_devices — one --hostpciN spec per line. Blank lines
-  and `#` comments (including trailing) are ignored."
+(defn- device-lines
+  "Read a machines/<name>/{pci,usb}_devices file — one qm spec per line. Blank
+  lines and `#` comments (including trailing) are ignored."
   [path]
   (when (fs/exists? path)
     (->> (str/split-lines (slurp path))
@@ -212,35 +212,41 @@
          (remove str/blank?)
          vec)))
 
-(defn- existing-hostpci-indices
-  "Indices N present as `hostpciN:` in the current `qm config` output."
-  [config-str]
-  (->> (str/split-lines config-str)
-       (keep #(second (re-find #"^hostpci(\d+):" %)))
-       (map parse-long)
-       (remove nil?)
-       sort
-       vec))
+(defn- existing-indices
+  "Indices N present as `<prefix>N:` in the current `qm config` output."
+  [prefix config-str]
+  (let [re (re-pattern (str "^" prefix "(\\d+):"))]
+    (->> (str/split-lines config-str)
+         (keep #(second (re-find re %)))
+         (map parse-long)
+         (remove nil?)
+         sort
+         vec)))
 
-(defn- apply-pci-passthrough!
-  "Sync `machines/<name>/pci_devices` to the VM's `--hostpciN` config. Drops any
-  existing hostpciN entries first, then re-adds from the file (starting at 0).
-  A no-op when the file is missing or contains no entries and none were
-  previously set."
+(def ^:private passthrough-kinds
+  [{:file "pci_devices" :prefix "hostpci" :label "PCI"}
+   {:file "usb_devices" :prefix "usb" :label "USB"}])
+
+(defn- apply-passthrough!
+  "Sync `machines/<name>/pci_devices` to `--hostpciN` and
+  `machines/<name>/usb_devices` to `--usbN`. For each kind, drops any existing
+  entries first, then re-adds from the file (starting at 0). A no-op for a kind
+  whose file is missing or empty and that had none previously set."
   [cfg name]
   (let [vmid (get-vmid cfg name)
         md (machine/machine-dir cfg name)
-        entries (or (pci-device-lines (str md "/pci_devices")) [])
-        current (try (pve-ssh cfg (format "qm config %s" vmid)) (catch Exception _ ""))
-        old-idx (existing-hostpci-indices current)]
-    (when (or (seq entries) (seq old-idx))
-      (println (format "Configuring PCI passthrough for VM '%s' (VMID: %s)..." name vmid))
-      (when (seq old-idx)
-        (let [keys (str/join "," (map #(str "hostpci" %) old-idx))]
-          (pve-ssh-soft cfg (format "qm set %s --delete %s" vmid keys))))
-      (doseq [[i spec] (map-indexed vector entries)]
-        (pve-ssh! cfg (format "qm set %s --hostpci%d %s" vmid i spec)))
-      (println (format "Configured %d PCI passthrough device(s)." (count entries))))))
+        current (try (pve-ssh cfg (format "qm config %s" vmid)) (catch Exception _ ""))]
+    (doseq [{:keys [file prefix label]} passthrough-kinds]
+      (let [entries (or (device-lines (str md "/" file)) [])
+            old-idx (existing-indices prefix current)]
+        (when (or (seq entries) (seq old-idx))
+          (println (format "Configuring %s passthrough for VM '%s' (VMID: %s)..." label name vmid))
+          (when (seq old-idx)
+            (let [keys (str/join "," (map #(str prefix %) old-idx))]
+              (pve-ssh-soft cfg (format "qm set %s --delete %s" vmid keys))))
+          (doseq [[i spec] (map-indexed vector entries)]
+            (pve-ssh! cfg (format "qm set %s --%s%d %s" vmid prefix i spec)))
+          (println (format "Configured %d %s passthrough device(s)." (count entries) label)))))))
 
 (defn list-display-pci
   "Query PVE for PCI devices whose class starts with 0x03 (display: VGA / 3D /
@@ -380,7 +386,7 @@
               (pve-ssh cfg (format "rm -rf %s/%s" stg name))
               (fs/delete-if-exists (str vd "/boot-flat.qcow2"))
               (sync-firewall! cfg name)
-              (apply-pci-passthrough! cfg name)
+              (apply-passthrough! cfg name)
               (println (format "Created VM '%s' on Proxmox (VMID: %s)" name vmid))
               (println (format "  Boot disk imported to %s" (:pve-storage cfg)))
               (println (format "  Var disk imported to %s (%s)" (:pve-storage cfg) var-size))
@@ -413,7 +419,7 @@
         (println "Cleaning up staging files...")
         (pve-ssh cfg (format "rm -rf %s/%s" stg name))
         (sync-firewall! cfg name)
-        (apply-pci-passthrough! cfg name)
+        (apply-passthrough! cfg name)
         (println (format "Created mutable VM '%s' on Proxmox (VMID: %s)" name vmid))
         (println (format "  Disk imported to %s (%s)" (:pve-storage cfg) disk-size))
         (println (format "  Hostname: %s" (machine/read-field cfg name "hostname")))
@@ -457,7 +463,7 @@
         (identity/warn-host-key-not-synced! cfg name)
         (println "Identity files synced.")
         (sync-firewall! cfg name)
-        (apply-pci-passthrough! cfg name)
+        (apply-passthrough! cfg name)
         (when was-running
           (println "Restarting VM...")
           (b/start this cfg name)))))
@@ -471,7 +477,7 @@
       (spit (str (machine/machine-dir cfg name) "/vcpus") (str vcpus "\n"))
       (println (format "Updating VM config on Proxmox (VMID: %s)..." vmid))
       (pve-ssh! cfg (format "qm set %s --memory %s --cores %s" vmid memory vcpus))
-      (apply-pci-passthrough! cfg name)
+      (apply-passthrough! cfg name)
       (println (format "VM config updated: memory=%sMB, vcpus=%s" memory vcpus))))
 
   (define [_ cfg name]
