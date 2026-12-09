@@ -46,6 +46,37 @@
         (semi-mutable? cfg name) "semi-mutable"
         :else "immutable"))
 
+(def ^:private storage-name-re
+  "Storage ids safe to interpolate into a Proxmox SSH command."
+  #"[A-Za-z0-9_.-]+")
+
+(defn valid-storage-name?
+  "True when `s` is one Proxmox storage id: letters, digits, `_`, `.`, `-`."
+  [s]
+  (boolean (when (string? s) (re-matches storage-name-re s))))
+
+(defn storage-of
+  "The Proxmox storage to use for this machine's disks: the machine's
+  `storage` file when present and non-blank, otherwise the backend's global
+  default (:pve-storage cfg, from PVE_STORAGE). Proxmox backends only.
+
+  Aborts when the chosen name is outside [A-Za-z0-9_.-]+. Every caller
+  interpolates the result into an SSH command."
+  [cfg name]
+  (let [file (read-field cfg name "storage")
+        from-file? (not (str/blank? file))
+        s (if from-file? file (:pve-storage cfg))]
+    (when-not (valid-storage-name? s)
+      (println (format "Error: invalid Proxmox storage name %s for machine '%s' (%s)."
+                       (pr-str s)
+                       name
+                       (if from-file?
+                         (format "machines/%s/storage" name)
+                         "PVE_STORAGE")))
+      (println "Storage names must match [A-Za-z0-9_.-]+ (letters, digits, '_', '.', '-').")
+      (System/exit 1))
+    s))
+
 (defn list-machines
   "Return a sorted vector of {:name :profile} for every machine config dir.
   :profile is \"unknown\" when the machine has no profile file."
@@ -1030,13 +1061,20 @@
     (println (format "Machine config ready: %s/" md))))
 
 (defn init-machine-clone
-  "Initialize a clone's machine config: copy config from source, fresh identity."
+  "Initialize a clone's machine config: copy config from source, fresh identity.
+
+  Copies the optional Proxmox `storage` file so proxmox and proxmox-lxc clones
+  are created on the source machine's storage (`storage-of` reads it after this
+  returns). The destination directory must not already exist."
   [cfg source dest network]
   (let [src (machine-dir cfg source)
         dst (machine-dir cfg dest)]
     (fs/create-dirs dst)
+    ;; `storage` is the optional Proxmox pin. Both KVM and LXC clone read it
+    ;; via storage-of after this returns. Copying an absent file is a no-op,
+    ;; including on libvirt.
     (doseq [f ["admin_authorized_keys" "user_authorized_keys" "tcp_ports" "udp_ports"
-               "resolv.conf" "hosts" "root_password_hash" "profile"]]
+               "resolv.conf" "hosts" "root_password_hash" "profile" "storage"]]
       (when (fs/exists? (str src "/" f))
         (fs/copy (str src "/" f) (str dst "/" f) {:replace-existing true})))
     ;; network: override or copy from source

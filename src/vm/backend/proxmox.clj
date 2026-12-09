@@ -87,10 +87,11 @@
 
 (defn- resolve-disk-format
   "Return the disk format to use, honoring PVE_DISK_FORMAT unless it's \"auto\"
-  (or blank), in which case detect from the storage type. Memoized per storage."
-  [cfg]
+  (or blank), in which case detect from the type of this machine's storage
+  (`storage-of`: machines/<name>/storage, else PVE_STORAGE). Memoized per storage."
+  [cfg name]
   (let [fmt (str/lower-case (or (:pve-disk-format cfg) "auto"))
-        stg (:pve-storage cfg)]
+        stg (machine/storage-of cfg name)]
     (if-not (contains? #{"" "auto"} fmt)
       fmt
       (or (get @storage-type-cache stg)
@@ -158,6 +159,19 @@
 
 (defn- disk-ref [config virtio]
   (some-> (config-line config virtio) (str/split #",") first))
+
+(defn- volume-id
+  "Canonical Proxmox volume id (`storage:volname`) from a qm drive value.
+  Strips trailing drive options (`size=`, `iothread=`, ...). Nil when `drive`
+  is missing, is not a volume id, or the storage prefix is not a safe storage
+  name (see `vm.machine/valid-storage-name?`)."
+  [drive]
+  (when (string? drive)
+    (let [raw (-> drive str/trim (str/split #"," 2) first)
+          storage (when (str/includes? raw ":")
+                    (first (str/split raw #":" 2)))]
+      (when (machine/valid-storage-name? storage)
+        raw))))
 
 (defn- agent-ipv4
   "The interface's first non-loopback IPv4 address, from a guest-agent
@@ -296,7 +310,7 @@
                              "--efidisk0 %s:1,efitype=4m,pre-enrolled-keys=0,format=%s "
                              "--serial0 socket --vga serial0 "
                              "--net0 virtio=%s,bridge=%s,firewall=%s")
-                        vmid name vcpus memory (:pve-storage cfg) (resolve-disk-format cfg)
+                        vmid name vcpus memory (machine/storage-of cfg name) (resolve-disk-format cfg name)
                         mac bridge (:pve-firewall cfg))))
 
 ;; ─── NBD mount helper ────────────────────────────────────────────────────────
@@ -304,8 +318,10 @@
 (defn- with-nbd-mount
   "Connect `disk-path` via qemu-nbd, mount partition `part` (e.g. \"p1\") at a
   fresh mount point, run (f mount-point), and always unmount/disconnect after.
-  Returns nil if no free nbd device (caller decides whether that is fatal)."
-  [cfg disk-path part mount-prefix fatal? f]
+  Returns nil if no free nbd device (caller decides whether that is fatal).
+  `name` is the machine whose storage selects the qemu-nbd format
+  (`resolve-disk-format`): the disk was imported onto that storage."
+  [cfg name disk-path part mount-prefix fatal? f]
   (let [mp (str mount-prefix "-" (pid-suffix))]
     (pve-ssh-soft cfg "modprobe nbd max_part=16 2>/dev/null || true")
     (pve-ssh cfg (format "mkdir -p %s" mp))
@@ -316,7 +332,7 @@
           (do (println "Warning: No free nbd device found, skipping") nil))
         (do
           (when fatal? (println (format "Using nbd device: %s" nbd)))
-          (pve-ssh cfg (format "qemu-nbd -f %s -c %s '%s'" (resolve-disk-format cfg) nbd disk-path))
+          (pve-ssh cfg (format "qemu-nbd -f %s -c %s '%s'" (resolve-disk-format cfg name) nbd disk-path))
           (Thread/sleep 2000)
           (pve-ssh-soft cfg (format "partprobe %s 2>/dev/null || true" nbd))
           (Thread/sleep 1000)
@@ -370,9 +386,9 @@
               (println "Transferring var disk to Proxmox...")
               (pve-rsync! cfg (str vd "/var.qcow2") (format "%s:%s/%s/var.qcow2" (:pve-host cfg) stg name))
               (println "Importing boot disk...")
-              (pve-ssh! cfg (format "qm importdisk %s %s/%s/boot.qcow2 %s --format %s" vmid stg name (:pve-storage cfg) (resolve-disk-format cfg)))
+              (pve-ssh! cfg (format "qm importdisk %s %s/%s/boot.qcow2 %s --format %s" vmid stg name (machine/storage-of cfg name) (resolve-disk-format cfg name)))
               (println "Importing var disk...")
-              (pve-ssh! cfg (format "qm importdisk %s %s/%s/var.qcow2 %s --format %s" vmid stg name (:pve-storage cfg) (resolve-disk-format cfg)))
+              (pve-ssh! cfg (format "qm importdisk %s %s/%s/var.qcow2 %s --format %s" vmid stg name (machine/storage-of cfg name) (resolve-disk-format cfg name)))
               (println "Attaching disks and configuring boot...")
               (let [cfg-str (pve-ssh cfg (format "qm config %s" vmid))
                     boot-vol (config-line cfg-str "unused0")
@@ -388,8 +404,8 @@
               (sync-firewall! cfg name)
               (apply-passthrough! cfg name)
               (println (format "Created VM '%s' on Proxmox (VMID: %s)" name vmid))
-              (println (format "  Boot disk imported to %s" (:pve-storage cfg)))
-              (println (format "  Var disk imported to %s (%s)" (:pve-storage cfg) var-size))
+              (println (format "  Boot disk imported to %s" (machine/storage-of cfg name)))
+              (println (format "  Var disk imported to %s (%s)" (machine/storage-of cfg name) var-size))
               (println (format "  Identity: hostname=%s" (machine/read-field cfg name "hostname")))))))))
 
   (create-disks-mutable [_ cfg name disk-size]
@@ -408,7 +424,7 @@
         (println "Transferring disk to Proxmox...")
         (pve-rsync! cfg disk (format "%s:%s/%s/disk.qcow2" (:pve-host cfg) stg name))
         (println "Importing disk...")
-        (pve-ssh! cfg (format "qm importdisk %s %s/%s/disk.qcow2 %s --format %s" vmid stg name (:pve-storage cfg) (resolve-disk-format cfg)))
+        (pve-ssh! cfg (format "qm importdisk %s %s/%s/disk.qcow2 %s --format %s" vmid stg name (machine/storage-of cfg name) (resolve-disk-format cfg name)))
         (println "Attaching disk and configuring boot...")
         (let [disk-vol (config-line (pve-ssh cfg (format "qm config %s" vmid)) "unused0")]
           (when (str/blank? disk-vol)
@@ -421,7 +437,7 @@
         (sync-firewall! cfg name)
         (apply-passthrough! cfg name)
         (println (format "Created mutable VM '%s' on Proxmox (VMID: %s)" name vmid))
-        (println (format "  Disk imported to %s (%s)" (:pve-storage cfg) disk-size))
+        (println (format "  Disk imported to %s (%s)" (machine/storage-of cfg name) disk-size))
         (println (format "  Hostname: %s" (machine/read-field cfg name "hostname")))
         (println)
         (println "NOTE: This is a mutable VM. To rebuild/upgrade from inside the VM:")
@@ -452,7 +468,7 @@
             (println (format "Var disk path: %s" var-path))
             (let [tmp (identity/stage-identity! cfg name)]
               (try
-                (with-nbd-mount cfg var-path "p1" "/mnt/nixos-var-sync" true
+                (with-nbd-mount cfg name var-path "p1" "/mnt/nixos-var-sync" true
                                 (fn [mp]
                                   (pve-ssh cfg (format "mkdir -p %s/identity" mp))
                                   (pve-rsync! cfg (str tmp "/") (format "%s:%s/identity/" (:pve-host cfg) mp))
@@ -666,7 +682,7 @@
       (let [var-path (pve-ssh cfg (format "pvesm path '%s'" var-ref))]
         (if (str/blank? var-path)
           (println (format "Warning: Could not resolve path for volume '%s', skipping overlay wipe" var-ref))
-          (with-nbd-mount cfg var-path "p1" "/mnt/nixos-overlay-wipe" false
+          (with-nbd-mount cfg name var-path "p1" "/mnt/nixos-overlay-wipe" false
                           (fn [mp]
                             (pve-ssh cfg (format "rm -rf %s/nix-overlay/upper %s/nix-overlay/work" mp mp))
                             (pve-ssh cfg (format "mkdir -p %s/nix-overlay/upper %s/nix-overlay/work" mp mp))
@@ -776,7 +792,7 @@
         (pve-rsync! cfg disk (format "%s:%s/%s/disk.qcow2" (:pve-host cfg) stg name))
         (println "Importing disk...")
         (pve-ssh! cfg (format "qm importdisk %s %s/%s/disk.qcow2 %s --format %s"
-                              vmid stg name (:pve-storage cfg) (resolve-disk-format cfg)))
+                              vmid stg name (machine/storage-of cfg name) (resolve-disk-format cfg name)))
         (println "Attaching disk and configuring boot...")
         (let [disk-vol (config-line (pve-ssh cfg (format "qm config %s" vmid)) "unused0")]
           (when (str/blank? disk-vol)
@@ -787,7 +803,7 @@
 
         ;; 5) Attach the cloud-init seed drive so cloned VMs pick it up on first boot
         (println "Attaching cloud-init drive...")
-        (pve-ssh! cfg (format "qm set %s --ide2 %s:cloudinit" vmid (:pve-storage cfg)))
+        (pve-ssh! cfg (format "qm set %s --ide2 %s:cloudinit" vmid (machine/storage-of cfg name)))
 
         ;; 6) Convert to a PVE template (also marks the disk read-only)
         (println "Converting to PVE template...")
@@ -799,7 +815,7 @@
         (println)
         (println (format "Template '%s' created on Proxmox (VMID: %s)" name vmid))
         (println (format "  Profile: %s" combined))
-        (println (format "  Storage: %s" (:pve-storage cfg)))
+        (println (format "  Storage: %s" (machine/storage-of cfg name)))
         (println (format "  Bridge:  %s" bridge))
         (println (format "  Disk:    %s" disk-size))
         (println)
@@ -835,7 +851,7 @@
             bridge (bridge-for cfg dest)
             mac (machine/read-field cfg dest "mac-address")]
         (println (format "Cloning VM on Proxmox (%s -> %s)..." source-vmid dest-vmid))
-        (pve-ssh! cfg (format "qm clone %s %s --full 1 --name %s --storage %s" source-vmid dest-vmid dest (:pve-storage cfg)))
+        (pve-ssh! cfg (format "qm clone %s %s --full 1 --name %s --storage %s" source-vmid dest-vmid dest (machine/storage-of cfg dest)))
         (pve-ssh! cfg (format "qm set %s --net0 virtio=%s,bridge=%s,firewall=%s" dest-vmid mac bridge (:pve-firewall cfg)))
         (pve-ssh! cfg (format "qm set %s --memory %s --cores %s" dest-vmid memory vcpus))
         (if (machine/mutable? cfg source)
@@ -845,7 +861,7 @@
                   disk-path (pve-ssh cfg (format "pvesm path '%s'" disk-ref*))
                   hostname (machine/read-field cfg dest "hostname")
                   machine-id (machine/read-field cfg dest "machine-id")]
-              (with-nbd-mount cfg disk-path "p2" "/mnt/nixos-clone-identity" false
+              (with-nbd-mount cfg dest disk-path "p2" "/mnt/nixos-clone-identity" false
                               (fn [mp]
                                 (pve-ssh cfg (format "echo '%s' > %s/etc/hostname" hostname mp))
                                 (pve-ssh cfg (format "echo '%s' > %s/etc/machine-id" machine-id mp))
@@ -856,7 +872,7 @@
             (println "Wiping SSH host key inherited from source...")
             (let [var-ref (disk-ref (pve-ssh cfg (format "qm config %s" dest-vmid)) "virtio1")
                   var-path (pve-ssh cfg (format "pvesm path '%s'" var-ref))]
-              (with-nbd-mount cfg var-path "p1" "/mnt/nixos-ssh-cleanup" false
+              (with-nbd-mount cfg dest var-path "p1" "/mnt/nixos-ssh-cleanup" false
                               (fn [mp]
                                 (pve-ssh-soft cfg (format "rm -f %s/identity/ssh_host_ed25519_key %s/identity/ssh_host_ed25519_key.pub" mp mp)))))
             (b/sync-identity this cfg dest)))
@@ -900,13 +916,22 @@
       (println "Transferring new boot disk to Proxmox...")
       (pve-rsync! cfg (str vd "/boot-flat.qcow2") (format "%s:%s/%s/boot.qcow2" (:pve-host cfg) stg name))
       (pve-ssh-soft cfg (format "qm set %s --delete virtio0" vmid))
-      (let [old-disk (some-> (->> (str/split-lines (try (pve-ssh cfg (format "qm config %s" vmid)) (catch Exception _ "")))
-                                  (filter #(str/starts-with? % "unused")) first)
-                             (str/replace #"^unused[0-9]*: " ""))]
-        (when-not (str/blank? old-disk)
-          (pve-ssh-soft cfg (format "pvesh delete /nodes/%s/storage/%s/content/%s" (pc/node cfg) (:pve-storage cfg) old-disk))))
+      (let [old-drive (some-> (->> (str/split-lines (try (pve-ssh cfg (format "qm config %s" vmid)) (catch Exception _ "")))
+                                   (filter #(str/starts-with? % "unused")) first)
+                              (str/replace #"^unused[0-9]*: " ""))
+            ;; Volume id is `storage:volname`. Delete on that storage, not
+            ;; machines/<name>/storage — the file may have been edited after
+            ;; the disk was imported.
+            old-vol (volume-id old-drive)]
+        (if old-vol
+          (pve-ssh-soft cfg (format "pvesh delete /nodes/%s/storage/%s/content/%s"
+                                    (pc/node cfg)
+                                    (first (str/split old-vol #":" 2))
+                                    old-vol))
+          (when-not (str/blank? old-drive)
+            (println (format "Warning: leaving detached disk '%s' unused; its storage id is not a safe storage name." old-drive)))))
       (println "Importing new boot disk...")
-      (pve-ssh! cfg (format "qm importdisk %s %s/%s/boot.qcow2 %s --format %s" vmid stg name (:pve-storage cfg) (resolve-disk-format cfg)))
+      (pve-ssh! cfg (format "qm importdisk %s %s/%s/boot.qcow2 %s --format %s" vmid stg name (machine/storage-of cfg name) (resolve-disk-format cfg name)))
       (let [new-disk (some-> (->> (str/split-lines (pve-ssh cfg (format "qm config %s" vmid)))
                                   (filter #(str/starts-with? % "unused")) last)
                              (str/replace #"^unused[0-9]*: " ""))]
@@ -1039,7 +1064,7 @@
         (b/force-stop this cfg name)
         (pve-ssh-soft cfg (format "qm destroy %s --destroy-unreferenced-disks 1 --purge 1" vmid))
         (println "Restoring VM from backup...")
-        (pve-ssh! cfg (format "qmrestore %s %s --storage %s" backup-file vmid (:pve-storage cfg)))
+        (pve-ssh! cfg (format "qmrestore %s %s --storage %s" backup-file vmid (machine/storage-of cfg name)))
         (println)
         (println (format "Restore complete. Start VM with: BACKEND=proxmox just start %s" name))))))
 
